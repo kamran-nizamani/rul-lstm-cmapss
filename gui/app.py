@@ -4,112 +4,64 @@ Run the notebook first (it writes outputs/models/), then:
 
     streamlit run gui/app.py
 
-Features
-  * Load a C-MAPSS test file (upload or path), FD001 or FD003, optional RUL file
-  * Single-engine view: predicted RUL, health status, RUL trajectory, true-RUL error
-  * Window 10 / 30 / 50 or an ensemble (average of all three)
-  * Sensor explorer: plot any retained sensors for the selected engine
-  * Fleet view: every engine ranked by predicted RUL, status counts, CSV download
-  * With an RUL file: RMSE / MAE, predicted-vs-true scatter, per-engine error table
-  * Adjustable Healthy / Warning thresholds (display only, not part of the research)
+Tabs
+  * Single engine : predicted RUL, health status, trajectory, error vs a true RUL, sensor explorer,
+                    warning when the engine is shorter than the window (front-padded input)
+  * Compare       : overlay the predicted RUL trajectories of several engines
+  * Fleet         : every engine ranked by urgency, status counts, CSV download,
+                    RMSE / MAE and predicted-vs-true scatter when an RUL file is given
+  * Experiment    : the measured results and plots from the notebook run
+Window 10 / 30 / 50 or an ensemble (average of the three). Status thresholds are display only.
 """
 import io
-import json
+import sys
 from pathlib import Path
 
-import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
 import streamlit as st
-import torch
-import torch.nn as nn
-from numpy.lib.stride_tricks import sliding_window_view
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rul_core import (RUL_CAP, WINDOWS, load_artifacts, make_windows, padded_windows,  # noqa: E402
+                      predict_last, predict_trajectory, predict_windows, read_cmapss, read_rul,
+                      status_of)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-RUL_CAP = 125
-WINDOWS = [10, 30, 50]
-COLUMNS = ["unit", "cycle"] + [f"op{i}" for i in range(1, 4)] + [f"s{i}" for i in range(1, 22)]
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+ROOT = Path(__file__).resolve().parents[1]
 STATUS_COLORS = {"Healthy": "#16a34a", "Warning": "#f59e0b", "Critical": "#dc2626"}
 
-
-class LSTMRegressor(nn.Module):
-    """Same architecture as the notebook (section 5.3)."""
-
-    def __init__(self, n_features, hidden_size=64, num_layers=2, dropout=0.2):
-        super().__init__()
-        self.lstm = nn.LSTM(n_features, hidden_size, num_layers=num_layers, batch_first=True,
-                            dropout=dropout if num_layers > 1 else 0.0)
-        self.head = nn.Sequential(nn.Linear(hidden_size, 32), nn.ReLU(), nn.Linear(32, 1))
-
-    def forward(self, x):
-        out, _ = self.lstm(x)
-        return self.head(out[:, -1, :]).squeeze(-1)
+# Numbers printed by the notebook run (seed 42). Shown as-is in the Experiment tab.
+NOTEBOOK_FD001 = pd.DataFrame({
+    "Model": ["Average-RUL baseline", "LSTM window 10", "LSTM window 30", "LSTM window 50"],
+    "Train RMSE": [None, 17.175, 12.731, 11.202],
+    "Val RMSE": [None, 15.537, 11.663, 10.184],
+    "Test RMSE": [41.942, 17.972, 13.377, 14.784],
+    "Test MAE": [34.830, 12.287, 9.631, 10.557],
+})
+NOTEBOOK_FD003 = pd.DataFrame({
+    "Model": ["Average-RUL baseline", "LSTM window 10", "LSTM window 30", "LSTM window 50"],
+    "RMSE": [41.289, 48.884, 49.101, 49.397],
+    "MAE": [34.880, 32.514, 31.154, 32.013],
+    "R2": [-0.111, -0.558, -0.572, -0.591],
+})
 
 
 @st.cache_resource(show_spinner=False)
-def load_artifacts(model_dir: str):
-    d = Path(model_dir)
-    scaler = joblib.load(d / "scaler_fd001.joblib")
-    feature_cols = json.load(open(d / "feature_columns.json"))["feature_cols"]
-    models = {}
-    for w in WINDOWS:
-        ckpt = torch.load(d / f"lstm_window_{w}.pt", map_location=DEVICE)
-        hp = ckpt["hparams"]
-        m = LSTMRegressor(ckpt["n_features"], hp["hidden"], hp["layers"], hp["dropout"]).to(DEVICE)
-        m.load_state_dict(ckpt["state_dict"])
-        m.eval()
-        models[w] = m
-    return scaler, feature_cols, models
+def cached_artifacts(model_dir: str):
+    return load_artifacts(model_dir)
 
 
-def read_cmapss(source) -> pd.DataFrame:
-    df = pd.read_csv(source, sep=r"\s+", header=None)
-    if df.shape[1] != len(COLUMNS):
-        raise ValueError(f"Expected {len(COLUMNS)} columns, found {df.shape[1]}. Is this a C-MAPSS file?")
-    df.columns = COLUMNS
-    df["unit"] = df["unit"].astype(int)
-    df["cycle"] = df["cycle"].astype(int)
-    return df.sort_values(["unit", "cycle"]).reset_index(drop=True)
-
-
-def read_rul(source) -> np.ndarray:
-    r = pd.read_csv(source, sep=r"\s+", header=None)
-    if r.shape[1] != 1:
-        raise ValueError("RUL file must have exactly one column.")
-    return r.iloc[:, 0].astype(float).to_numpy()
-
-
-def make_windows(feats: np.ndarray, w: int) -> np.ndarray:
-    """(n_cycles, f) -> (n_cycles, w, f); window i ends at cycle i, front-padded."""
-    pad = np.repeat(feats[:1], w - 1, axis=0)
-    padded = np.concatenate([pad, feats], axis=0)
-    win = sliding_window_view(padded, window_shape=w, axis=0)
-    return np.ascontiguousarray(win.transpose(0, 2, 1)).astype(np.float32)
-
-
-@torch.no_grad()
-def predict_windows(model, X: np.ndarray) -> np.ndarray:
-    pred = model(torch.from_numpy(X).to(DEVICE)).cpu().numpy() * RUL_CAP
-    return np.clip(pred, 0, RUL_CAP)
-
-
-def predict_trajectory(models, feats, mode):
-    """Predicted RUL at every cycle of one engine. mode = 10/30/50 or 'Ensemble'."""
-    if mode == "Ensemble":
-        return np.mean([predict_windows(models[w], make_windows(feats, w)) for w in WINDOWS], axis=0)
-    return predict_windows(models[int(mode)], make_windows(feats, int(mode)))
-
-
-def status_of(rul: float, healthy_at: float, warning_at: float) -> str:
-    if rul >= healthy_at:
-        return "Healthy"
-    if rul >= warning_at:
-        return "Warning"
-    return "Critical"
+@st.cache_data(show_spinner=False)
+def fleet_predictions(df: pd.DataFrame, _models, _scaler, feature_cols, mode):
+    rows = []
+    for u, g in df.groupby("unit"):
+        feats = _scaler.transform(g[feature_cols]).astype(np.float32)
+        rows.append({"engine": int(u), "cycles_observed": int(len(g)),
+                     "predicted_RUL": round(predict_last(_models, feats, mode), 2)})
+    return pd.DataFrame(rows)
 
 
 def style_fig(ax):
@@ -121,21 +73,6 @@ def style_fig(ax):
 def badge(label: str) -> str:
     return (f"<span style='background:{STATUS_COLORS[label]};color:white;padding:4px 14px;"
             f"border-radius:999px;font-weight:600'>{label}</span>")
-
-
-@st.cache_data(show_spinner=False)
-def fleet_predictions(df: pd.DataFrame, _models, _scaler, feature_cols, mode):
-    rows = []
-    for u, g in df.groupby("unit"):
-        feats = _scaler.transform(g[feature_cols]).astype(np.float32)
-        if mode == "Ensemble":
-            per_w = {w: float(predict_windows(_models[w], make_windows(feats[-w:], w))[-1]) for w in WINDOWS}
-            pred = float(np.mean(list(per_w.values())))
-        else:
-            w = int(mode)
-            pred = float(predict_windows(_models[w], make_windows(feats[-w:], w))[-1])
-        rows.append({"engine": int(u), "last_cycle": int(g["cycle"].max()), "predicted_RUL": round(pred, 2)})
-    return pd.DataFrame(rows)
 
 
 # ----------------------------------------------------------------------------- UI
@@ -155,11 +92,32 @@ with st.sidebar:
     healthy_at = st.slider("Healthy at or above", 40, 125, 75)
     warning_at = st.slider("Warning at or above", 5, 70, 30)
 
+tab_engine, tab_compare, tab_fleet, tab_exp = st.tabs(
+    ["Single engine", "Compare engines", "Fleet overview", "Experiment results"])
+
+# ---------------------------------------------------------------- experiment results (no models needed)
+with tab_exp:
+    st.subheader("FD001: baseline vs LSTM window size")
+    st.dataframe(NOTEBOOK_FD001, hide_index=True, width="stretch")
+    st.caption("Window 30 is best on the official FD001 test set; every LSTM beats the baseline. "
+               "One seed, 100 test engines: differences of a few cycles may be noise.")
+    st.subheader("FD003: models trained on FD001 only (no retraining)")
+    st.dataframe(NOTEBOOK_FD003, hide_index=True, width="stretch")
+    st.caption("None of the LSTMs beats the constant baseline on FD003, so transfer to the second fault mode is poor.")
+    for fname, cap in [("03_fd001_rmse_by_window.png", "FD001 RMSE by window size"),
+                       ("04_fd003_pred_vs_true.png", "FD003 predicted vs true RUL"),
+                       ("05_fd003_trajectories.png", "Three FD003 engines through time")]:
+        p = ROOT / "docs" / "images" / fname
+        if p.exists():
+            st.image(str(p), caption=cap)
+
 if not (Path(model_dir) / "scaler_fd001.joblib").exists():
-    st.error(f"No trained models in '{model_dir}'. Run the notebook first so it writes outputs/models/.")
+    for t in (tab_engine, tab_compare, tab_fleet):
+        with t:
+            st.error(f"No trained models in '{model_dir}'. Run the notebook first so it writes outputs/models/.")
     st.stop()
 
-scaler, feature_cols, models = load_artifacts(model_dir)
+scaler, feature_cols, models = cached_artifacts(model_dir)
 
 df = None
 try:
@@ -168,11 +126,15 @@ try:
     elif path_in.strip():
         df = read_cmapss(path_in.strip())
 except Exception as e:  # noqa: BLE001
-    st.error(f"Could not read the test file: {e}")
+    for t in (tab_engine, tab_compare, tab_fleet):
+        with t:
+            st.error(f"Could not read the test file: {e}")
     st.stop()
 
 if df is None:
-    st.info("Upload a C-MAPSS test file in the sidebar to begin.")
+    for t in (tab_engine, tab_compare, tab_fleet):
+        with t:
+            st.info("Upload a C-MAPSS test file in the sidebar to begin.")
     st.stop()
 
 true_rul = None
@@ -188,22 +150,24 @@ if rul_up is not None:
 
 engines = sorted(df["unit"].unique().tolist())
 st.success(f"Loaded {len(engines)} engines, {len(df):,} rows.")
-tab_engine, tab_fleet = st.tabs(["Single engine", "Fleet overview"])
+
+
+def engine_features(u):
+    g = df[df["unit"] == u].sort_values("cycle")
+    return g, scaler.transform(g[feature_cols]).astype(np.float32)
+
 
 # ---------------------------------------------------------------- single engine
 with tab_engine:
     c1, c2 = st.columns([1, 3])
     with c1:
         engine = st.selectbox("Engine ID", engines)
-        default_true = ""
-        if true_rul is not None:
-            default_true = f"{float(true_rul[engines.index(engine)]):.0f}"
+        default_true = f"{float(true_rul[engines.index(engine)]):.0f}" if true_rul is not None else ""
         true_txt = st.text_input("True RUL at last cycle (optional)", value=default_true,
                                  key=f"true_{engine}_{default_true}")
         sensors = st.multiselect("Sensors to plot", feature_cols, default=feature_cols[2:5])
 
-    g = df[df["unit"] == engine].sort_values("cycle")
-    feats = scaler.transform(g[feature_cols]).astype(np.float32)
+    g, feats = engine_features(engine)
     cycles = g["cycle"].to_numpy()
     traj = predict_trajectory(models, feats, mode)
     last = float(traj[-1])
@@ -224,6 +188,11 @@ with tab_engine:
             m3.metric("Error (pred - true)", f"{last - min(true_val, RUL_CAP):+.1f}",
                       help="True RUL is capped at 125, as in training.")
         st.markdown(badge(label), unsafe_allow_html=True)
+        short = padded_windows(len(cycles), mode)
+        if short:
+            st.warning(f"This engine has only {len(cycles)} cycles, fewer than window(s) {short}. "
+                       "Those windows are front-padded with the first reading, which can bias the "
+                       "prediction upward.")
 
         fig, ax = plt.subplots(figsize=(8, 3.4))
         ax.plot(cycles, traj, color="#6366f1", lw=2.2, label=f"Predicted RUL ({mode})")
@@ -260,6 +229,34 @@ with tab_engine:
         fig.tight_layout()
         st.pyplot(fig)
         plt.close(fig)
+
+# ---------------------------------------------------------------- compare engines
+with tab_compare:
+    picks = st.multiselect("Engines to compare (up to 6)", engines, default=engines[:3], max_selections=6)
+    if picks:
+        fig, ax = plt.subplots(figsize=(9, 4))
+        for u in picks:
+            gu, fu = engine_features(u)
+            ax.plot(gu["cycle"], predict_trajectory(models, fu, mode), lw=1.8, label=f"engine {u}")
+        ax.axhline(healthy_at, color="#16a34a", ls=":", lw=1)
+        ax.axhline(warning_at, color="#dc2626", ls=":", lw=1)
+        ax.set_xlabel("Operating cycle")
+        ax.set_ylabel(f"Predicted RUL ({mode})")
+        ax.set_ylim(0, RUL_CAP + 10)
+        ax.legend(fontsize=8, ncol=3)
+        style_fig(ax)
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+        rows = []
+        for u in picks:
+            _, fu = engine_features(u)
+            p = predict_last(models, fu, mode)
+            rows.append({"engine": u, "cycles_observed": len(fu), "predicted_RUL": round(p, 2),
+                         "status": status_of(p, healthy_at, warning_at)})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    else:
+        st.info("Pick at least one engine.")
 
 # ---------------------------------------------------------------- fleet overview
 with tab_fleet:
