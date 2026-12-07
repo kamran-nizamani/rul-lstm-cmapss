@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+outputs/
+cmapss_lstm_outputs.zip
+CMaps/
+*.pt
+*.joblib
